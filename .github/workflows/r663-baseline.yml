@@ -6,6 +6,7 @@ on:
     branches:
       - baseline/r663-reproduction
       - baseline/r663-reproduction-fix
+      - baseline/r663-prepared-tree-export
 
 permissions:
   contents: read
@@ -58,7 +59,7 @@ jobs:
           sudo apt-get install -y \
             bc bison build-essential ccache cpio flex git gh \
             libdw-dev libelf-dev libssl-dev lz4 python3 python3-pip \
-            rsync unzip wget zip zlib1g-dev cmake
+            rsync unzip wget zip zlib1g-dev cmake zstd
           python3 -m pip install --break-system-packages lxml
 
       - name: Verify pinned Clang build catalogue checksum
@@ -212,6 +213,29 @@ jobs:
           chmod +x build.sh functions.sh
           ./build.sh
 
+      - name: Package exact r663 prepared kernel build tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -d ksrc
+          test -d out
+          test -s out/.config
+          test -s out/Module.symvers
+          echo "=== PREPARED TREE SIZES ==="
+          du -sh ksrc out
+          echo "=== RUNNER FREE SPACE ==="
+          df -h .
+          mkdir -p artifacts
+          tar --zstd -cf artifacts/GKID-r663-prepared-build-tree.tar.zst ksrc out
+          test -s artifacts/GKID-r663-prepared-build-tree.tar.zst
+          archive_bytes=$(stat -c '%s' artifacts/GKID-r663-prepared-build-tree.tar.zst)
+          echo "Prepared tree archive bytes: $archive_bytes"
+          if [ "$archive_bytes" -ge 9500000000 ]; then
+            echo "Archive is too close to GitHub's 10 GB artifact limit."
+            exit 1
+          fi
+          sha256sum artifacts/GKID-r663-prepared-build-tree.tar.zst > artifacts/GKID-r663-prepared-build-tree.tar.zst.sha256
+
       - name: Build Candidate A against exact r663 baseline (compile-only)
         shell: bash
         run: |
@@ -307,9 +331,11 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: GKID-r663-baseline-config-and-Module.symvers
+          name: GKID-r663-prepared-tree-and-RTL8XXXU-candidate-A
           path: |
             artifacts/r663-baseline/
             artifacts/rtl8xxxu-exact-r663/
+            artifacts/GKID-r663-prepared-build-tree.tar.zst
+            artifacts/GKID-r663-prepared-build-tree.tar.zst.sha256
           if-no-files-found: error
           retention-days: 30
