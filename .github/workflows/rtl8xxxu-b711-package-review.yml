@@ -67,7 +67,7 @@ jobs:
 
           KO="$CAND/rtl8xxxu_git.ko"
           test -s "$KO"
-          expected_ko="$(awk '$2 ~ /rtl8xxxu_git\\.ko$/ {print $1}' "$CAND/SHA256SUMS")"
+          expected_ko="$(awk '$2 ~ /rtl8xxxu_git[.]ko$/ {print $1}' "$CAND/SHA256SUMS")"
           actual_ko="$(sha256sum "$KO" | awk '{print $1}')"
           test -n "$expected_ko"
           test "$actual_ko" = "$expected_ko"
