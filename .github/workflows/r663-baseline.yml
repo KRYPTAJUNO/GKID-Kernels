@@ -5,6 +5,8 @@ on:
   push:
     branches:
       - baseline/r663-reproduction
+      - baseline/r663-reproduction-fix
+      - baseline/r663-j2-memory-diagnostics
 
 permissions:
   contents: read
@@ -49,7 +51,6 @@ jobs:
       - name: Checkout isolated baseline branch
         uses: actions/checkout@v4
         with:
-          ref: baseline/r663-reproduction
           fetch-depth: 1
 
       - name: Install build dependencies
@@ -60,6 +61,30 @@ jobs:
             libdw-dev libelf-dev libssl-dev lz4 python3 python3-pip \
             rsync unzip wget zip zlib1g-dev cmake
           python3 -m pip install --break-system-packages lxml
+
+      - name: Verify pinned Clang build catalogue checksum
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import urllib.request
+
+          tag = os.environ["CLANG_TAG"]
+          expected = os.environ["CLANG_ARCHIVE_SHA256"].lower()
+          url = f"https://raw.githubusercontent.com/Neutron-Toolchains/clang-build-catalogue/main/{tag}-info.txt"
+          with urllib.request.urlopen(url, timeout=30) as response:
+              catalogue = response.read().decode("utf-8")
+          match = re.search(r"(?ms)^\[shasum\]\s*([0-9a-fA-F]{64})\s*$", catalogue)
+          if not match:
+              raise SystemExit(f"Missing valid [shasum] entry for Clang tag {tag}")
+          actual = match.group(1).lower()
+          if actual != expected:
+              raise SystemExit(
+                  f"Clang catalogue checksum mismatch for {tag}: "
+                  f"expected pinned {expected}, catalogue reports {actual}"
+              )
+          print(f"Pinned Clang catalogue checksum verified for {tag}: {actual}")
+          PY
 
       - name: Pin the historical build inputs and make the script artifact-only
         shell: bash
@@ -105,10 +130,21 @@ jobs:
               'git clone "https://github.com/tiann/KernelSU" && '
               'git -C KernelSU fetch --depth=1 origin "$KSU_COMMIT" && '
               'git -C KernelSU checkout --detach "$KSU_COMMIT" && '
-              'echo "[+] Pinned KernelSU repository cloned."'
+              'git -C KernelSU fetch --deepen=1 origin "$KSU_COMMIT" && '
+              'git -C KernelSU rev-parse --verify HEAD^ >/dev/null && '
+              'echo "[+] Pinned KernelSU repository cloned with parent history."'
           )
 
-          replace_once(
+          def replace_all(path, old, new):
+              p = Path(path)
+              s = p.read_text()
+              count = s.count(old)
+              if count < 1:
+                  raise SystemExit(f"{path}: expected at least one occurrence, found {count}: {old[:120]!r}")
+              p.write_text(s.replace(old, new))
+              print(f"{path}: replaced {count} occurrences of {old[:80]!r}")
+
+          replace_all(
               "build.sh",
               'https://github.com/WildKernels/kernel_patches/raw/main/',
               'https://github.com/WildKernels/kernel_patches/raw/$WILDKERNELS_PATCH_COMMIT/'
@@ -124,6 +160,12 @@ jobs:
               "functions.sh",
               'git clone --depth=1 https://git.kernel.org/pub/scm/devel/pahole/pahole.git "$pahole_dir"',
               'git clone --depth=1 --branch v1.32 https://git.kernel.org/pub/scm/devel/pahole/pahole.git "$pahole_dir"'
+          )
+
+          replace_once(
+              "build.sh",
+              '  -j$(nproc --all)',
+              '  -j2'
           )
 
           replace_once(
@@ -175,13 +217,128 @@ jobs:
         run: |
           set -euo pipefail
           chmod +x build.sh functions.sh
+
+          resource_report() {
+            echo "::group::Runner resource diagnostics"
+            date -u
+            echo "CPU threads visible: $(nproc --all)"
+            free -h || true
+            df -h "$GITHUB_WORKSPACE" /dev/shm || true
+            for f in \
+              /sys/fs/cgroup/memory.max \
+              /sys/fs/cgroup/memory.current \
+              /sys/fs/cgroup/memory.peak \
+              /sys/fs/cgroup/memory.events; do
+              if [ -r "$f" ]; then
+                echo "--- $f"
+                cat "$f"
+              fi
+            done
+            echo "::endgroup::"
+          }
+
+          trap 'status=$?; trap - EXIT; echo "Build exit status: $status"; resource_report; exit "$status"' EXIT
+          resource_report
           ./build.sh
+
+      - name: Build Candidate A against exact r663 baseline (compile-only)
+        shell: bash
+        run: |
+          set -euo pipefail
+          WORKDIR="$GITHUB_WORKSPACE"
+          KSRC="$WORKDIR/ksrc"
+          OUTDIR="$WORKDIR/out"
+          DRIVER_DIR="$WORKDIR/rtl8xxxu-candidate-a"
+          ARTIFACT_DIR="$WORKDIR/artifacts/rtl8xxxu-exact-r663"
+          DRIVER_COMMIT="b6411d673759740b5cf94f150937383dc2efeda6"
+          mkdir -p "$ARTIFACT_DIR"
+
+          test -s "$OUTDIR/.config"
+          test -s "$OUTDIR/Module.symvers"
+          test -s "$ARTIFACT_DIR/../r663-baseline/Module.symvers"
+          cmp "$OUTDIR/Module.symvers" "$ARTIFACT_DIR/../r663-baseline/Module.symvers"
+
+          git clone --no-checkout https://github.com/lwfinger/rtl8xxxu.git "$DRIVER_DIR"
+          git -C "$DRIVER_DIR" checkout --detach "$DRIVER_COMMIT"
+          test "$(git -C "$DRIVER_DIR" rev-parse HEAD)" = "$DRIVER_COMMIT"
+
+          mkdir -p "$WORKDIR/neutron-clang"
+          cd "$WORKDIR/neutron-clang"
+          bash <(curl -fsSL "https://raw.githubusercontent.com/Neutron-Toolchains/antman/$ANTMAN_COMMIT/antman") "-S=$CLANG_TAG"
+          test -x "$WORKDIR/neutron-clang/bin/clang"
+          export PATH="$WORKDIR/neutron-clang/bin:$PATH"
+          export KBUILD_BUILD_USER="GKID"
+          export KBUILD_BUILD_HOST="r663-abi-check"
+          export KCFLAGS="-w"
+
+          make -C "$KSRC" O="$OUTDIR" M="$DRIVER_DIR" \
+            ARCH=arm64 LLVM=1 LLVM_IAS=1 \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            CC=clang modules 2>&1 | tee "$ARTIFACT_DIR/module-build.log"
+
+          KO="$DRIVER_DIR/rtl8xxxu_git.ko"
+          test -s "$KO"
+          cp "$KO" "$ARTIFACT_DIR/"
+
+          modinfo "$KO" | tee "$ARTIFACT_DIR/module-modinfo.txt"
+          modinfo -F vermagic "$KO" | grep -Fx "$(cat "$OUTDIR/include/config/kernel.release") SMP preempt mod_unload modversions aarch64"
+          modinfo -F depends "$KO" | grep -Eq '(^|,)cfg80211(,|$)'
+          modinfo -F depends "$KO" | grep -Eq '(^|,)mac80211(,|$)'
+          modinfo -F alias "$KO" | grep -Fqi 'v0BDApB711'
+          modinfo -F firmware "$KO" | grep -Fx 'rtlwifi/rtl8710bufw_SMIC.bin'
+          modinfo -F firmware "$KO" | grep -Fx 'rtlwifi/rtl8710bufw_UMC.bin'
+
+          python3 - "$KO" "$OUTDIR/Module.symvers" "$ARTIFACT_DIR/abi-crc-report.txt" <<'PY'
+          import pathlib, re, subprocess, sys
+          ko, symvers, report = map(pathlib.Path, sys.argv[1:])
+          dumped = subprocess.check_output(["modprobe", "--dump-modversions", str(ko)], text=True)
+          imported = {}
+          for line in dumped.splitlines():
+              fields = line.split()
+              if len(fields) != 2:
+                  continue
+              crc, symbol = fields
+              imported[symbol] = int(crc, 0)
+          baseline = {}
+          for line in symvers.read_text().splitlines():
+              fields = line.split()
+              if len(fields) >= 2:
+                  try:
+                      baseline[fields[1]] = int(fields[0], 16)
+                  except ValueError:
+                      pass
+          missing = sorted(set(imported) - set(baseline))
+          mismatches = sorted((name, crc, baseline[name]) for name, crc in imported.items()
+                              if name in baseline and crc != baseline[name])
+          matched = len(imported) - len(missing) - len(mismatches)
+          report.write_text(
+              f"driver_module={ko.name}\nimported_symbols={len(imported)}\n"
+              f"exact_crc_matches={matched}\nmissing_symbols={len(missing)}\n"
+              f"crc_mismatches={len(mismatches)}\n"
+              + ("MISSING: " + ", ".join(missing) + "\n" if missing else "")
+              + ("MISMATCHES: " + ", ".join(f"{n}: module=0x{a:08x}, baseline=0x{b:08x}"
+                                             for n, a, b in mismatches) + "\n" if mismatches else "")
+          )
+          print(report.read_text())
+          if not imported or missing or mismatches:
+              raise SystemExit("ABI CRC verification failed")
+          PY
+
+          mkdir -p "$ARTIFACT_DIR/firmware/rtlwifi"
+          cp "$DRIVER_DIR/firmware/rtl8710bufw_SMIC.bin" "$ARTIFACT_DIR/firmware/rtlwifi/"
+          cp "$DRIVER_DIR/firmware/rtl8710bufw_UMC.bin" "$ARTIFACT_DIR/firmware/rtlwifi/"
+          (cd "$ARTIFACT_DIR/firmware" && sha256sum rtlwifi/*.bin > SHA256SUMS)
+          sha256sum "$ARTIFACT_DIR/rtl8xxxu_git.ko" > "$ARTIFACT_DIR/SHA256SUMS"
+          printf 'driver_commit=%s\nkernel_release=%s\n' "$DRIVER_COMMIT" "$(cat "$OUTDIR/include/config/kernel.release")" > "$ARTIFACT_DIR/build-metadata.txt"
+          echo "Candidate A exact-r663 compile and ABI verification passed. No install or flash performed."
 
       - name: Upload baseline ABI artifacts only
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: GKID-r663-baseline-config-and-Module.symvers
-          path: artifacts/r663-baseline/
+          path: |
+            artifacts/r663-baseline/
+            artifacts/rtl8xxxu-exact-r663/
           if-no-files-found: error
           retention-days: 30
