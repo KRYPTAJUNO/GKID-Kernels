@@ -41,6 +41,29 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y kmod unzip zstd zip
 
+      - name: Diagnose exact failing verification values
+        shell: bash
+        run: |
+          set +e
+          ROOT="$GITHUB_WORKSPACE/incoming"
+          BASE="$ROOT/r663-baseline"
+          CAND="$ROOT/rtl8xxxu-exact-r663"
+          KO="$CAND/rtl8xxxu_git.ko"
+          echo "=== BASELINE ==="
+          cat "$BASE/kernel.release"
+          sha256sum "$BASE/kernel.config" "$BASE/Module.symvers" "$ROOT/GKID-r663-prepared-build-tree.tar.zst"
+          grep 'CONFIG_MODVERSIONS' "$BASE/kernel.config"
+          echo "=== ABI REPORT ==="
+          cat "$CAND/abi-crc-report.txt"
+          echo "=== MODULE CHECKSUM ==="
+          cat "$CAND/SHA256SUMS"
+          sha256sum "$KO"
+          echo "=== MODULE INFO ==="
+          modinfo "$KO"
+          echo "=== FIRMWARE CHECKSUMS ==="
+          (cd "$CAND/firmware" && sha256sum -c SHA256SUMS)
+          echo "=== FIRMWARE FILES ==="
+          find "$CAND/firmware" -type f -printf '%P %s bytes\\n' | sort
       - name: Verify source artifact, kernel baseline, module ABI and firmware
         shell: bash
         run: |
