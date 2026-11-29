@@ -2,6 +2,9 @@ name: Package RTL8XXXU B711 candidate (review only)
 
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - rtl8xxxu-standalone-package-review
 
 permissions:
   actions: read
