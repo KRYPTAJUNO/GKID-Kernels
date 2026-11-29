@@ -163,6 +163,12 @@ jobs:
 
           replace_once(
               "build.sh",
+              '  -j$(nproc --all)',
+              '  -j2'
+          )
+
+          replace_once(
+              "build.sh",
               'set +eo pipefail\n\ncd $WORKDIR\n\nlog "Cloning anykernel from $(simplify_gh_url "$ANYKERNEL_REPO")"',
               'set +eo pipefail\n\n'
               'cd "$WORKDIR"\n'
@@ -210,6 +216,28 @@ jobs:
         run: |
           set -euo pipefail
           chmod +x build.sh functions.sh
+
+          resource_report() {
+            echo "::group::Runner resource diagnostics"
+            date -u
+            echo "CPU threads visible: $(nproc --all)"
+            free -h || true
+            df -h "$GITHUB_WORKSPACE" /dev/shm || true
+            for f in \
+              /sys/fs/cgroup/memory.max \
+              /sys/fs/cgroup/memory.current \
+              /sys/fs/cgroup/memory.peak \
+              /sys/fs/cgroup/memory.events; do
+              if [ -r "$f" ]; then
+                echo "--- $f"
+                cat "$f"
+              fi
+            done
+            echo "::endgroup::"
+          }
+
+          trap 'status=$?; trap - EXIT; echo "Build exit status: $status"; resource_report; exit "$status"' EXIT
+          resource_report
           ./build.sh
 
       - name: Build Candidate A against exact r663 baseline (compile-only)
