@@ -6,6 +6,7 @@ on:
     branches:
       - baseline/r663-reproduction
       - baseline/r663-reproduction-fix
+      - baseline/r663-j2-memory-diagnostics
 
 permissions:
   contents: read
