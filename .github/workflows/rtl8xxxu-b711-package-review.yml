@@ -1,0 +1,159 @@
+name: Package RTL8XXXU B711 candidate (review only)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: read
+
+concurrency:
+  group: rtl8xxxu-b711-package-review
+  cancel-in-progress: false
+
+jobs:
+  package-review:
+    name: Verify exact-r663 module and assemble review ZIP
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      SOURCE_RUN_ID: "46230328079"
+      EXPECTED_KERNEL_RELEASE: "6.1.177-GKID-r663-f391d5a36"
+      EXPECTED_PREPARED_TREE_SHA256: "75464dff46e72441ad73402a15427ae1c11c69b5965754ce650b25447af69b10"
+      EXPECTED_CONFIG_SHA256: "d135833047dbbd3225ed6feb844a94b5b0cc08ff929f4c7404a47731d184d53e"
+      EXPECTED_SYMVERS_SHA256: "243c78b33e51b6f9c375fd2f758f319af09e362f9965594630960e71bde46cc6"
+      DRIVER_COMMIT: "b6411d673759740b5cf94f150937383dc2efeda6"
+    steps:
+      - name: Download immutable Run 16 source artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: GKID-r663-prepared-tree-and-RTL8XXXU-candidate-A
+          repository: KRYPTAJUNO/GKID-Kernels
+          run-id: ${{ env.SOURCE_RUN_ID }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: incoming
+
+      - name: Install verification tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y kmod unzip zstd zip
+
+      - name: Verify source artifact, kernel baseline, module ABI and firmware
+        shell: bash
+        run: |
+          set -euo pipefail
+          ROOT="$GITHUB_WORKSPACE/incoming"
+          BASE="$ROOT/r663-baseline"
+          CAND="$ROOT/rtl8xxxu-exact-r663"
+          TREE="$ROOT/GKID-r663-prepared-build-tree.tar.zst"
+
+          test -s "$TREE"
+          actual_tree="$(sha256sum "$TREE" | awk '{print $1}')"
+          test "$actual_tree" = "$EXPECTED_PREPARED_TREE_SHA256"
+
+          test "$(cat "$BASE/kernel.release")" = "$EXPECTED_KERNEL_RELEASE"
+          test "$(sha256sum "$BASE/kernel.config" | awk '{print $1}')" = "$EXPECTED_CONFIG_SHA256"
+          test "$(sha256sum "$BASE/Module.symvers" | awk '{print $1}')" = "$EXPECTED_SYMVERS_SHA256"
+          grep -qx 'CONFIG_MODVERSIONS=y' "$BASE/kernel.config"
+
+          REPORT="$CAND/abi-crc-report.txt"
+          grep -qx 'imported_symbols=85' "$REPORT"
+          grep -qx 'exact_crc_matches=85' "$REPORT"
+          grep -qx 'missing_symbols=0' "$REPORT"
+          grep -qx 'crc_mismatches=0' "$REPORT"
+
+          KO="$CAND/rtl8xxxu_git.ko"
+          test -s "$KO"
+          expected_ko="$(awk '$2 ~ /rtl8xxxu_git\\.ko$/ {print $1}' "$CAND/SHA256SUMS")"
+          actual_ko="$(sha256sum "$KO" | awk '{print $1}')"
+          test -n "$expected_ko"
+          test "$actual_ko" = "$expected_ko"
+
+          test "$(modinfo -F vermagic "$KO")" = "$EXPECTED_KERNEL_RELEASE SMP preempt mod_unload modversions aarch64"
+          modinfo -F depends "$KO" | tr ',' '\n' | grep -qx cfg80211
+          modinfo -F depends "$KO" | tr ',' '\n' | grep -qx mac80211
+          mapfile -t aliases < <(modinfo -F alias "$KO")
+          test "${#aliases[@]}" -eq 1
+          printf '%s\n' "${aliases[0]}" | grep -Fqi 'v0BDApB711'
+          mapfile -t firmware < <(modinfo -F firmware "$KO")
+          test "${#firmware[@]}" -eq 2
+          printf '%s\n' "${firmware[@]}" | grep -Fxq 'rtlwifi/rtl8710bufw_SMIC.bin'
+          printf '%s\n' "${firmware[@]}" | grep -Fxq 'rtlwifi/rtl8710bufw_UMC.bin'
+
+          (cd "$CAND/firmware" && sha256sum -c SHA256SUMS)
+          test -s "$CAND/firmware/rtlwifi/rtl8710bufw_SMIC.bin"
+          test -s "$CAND/firmware/rtlwifi/rtl8710bufw_UMC.bin"
+
+          echo "All immutable Run 16 provenance, ABI, module metadata and firmware checks passed."
+
+      - name: Fetch pinned firmware redistribution notice
+        run: |
+          set -euo pipefail
+          git clone --filter=blob:none --no-checkout https://github.com/lwfinger/rtl8xxxu.git driver-source
+          git -C driver-source checkout --detach "$DRIVER_COMMIT"
+          test "$(git -C driver-source rev-parse HEAD)" = "$DRIVER_COMMIT"
+          test -s driver-source/firmware/LICENCE.rtlwifi_firmware.txt
+
+      - name: Assemble review-only KernelSU module ZIP
+        shell: bash
+        run: |
+          set -euo pipefail
+          ROOT="$GITHUB_WORKSPACE/incoming"
+          CAND="$ROOT/rtl8xxxu-exact-r663"
+          STAGE="$GITHUB_WORKSPACE/stage/rtl8xxxu-b711"
+          OUT="$GITHUB_WORKSPACE/dist"
+          mkdir -p "$STAGE/system/lib/modules" "$STAGE/system/vendor/firmware/rtlwifi" "$OUT"
+
+          cp "$CAND/rtl8xxxu_git.ko" "$STAGE/system/lib/modules/"
+          cp "$CAND/firmware/rtlwifi/"*.bin "$STAGE/system/vendor/firmware/rtlwifi/"
+          cp driver-source/firmware/LICENCE.rtlwifi_firmware.txt "$STAGE/"
+
+          cat > "$STAGE/module.prop" <<'EOF'
+          id=rtl8xxxu-b711-review
+          name=RTL8XXXU RTL8188GU/RTL8710BU (Review Candidate)
+          version=0.1.0-r663
+          versionCode=1
+          author=KRYPTAJUNO
+          description=Review-only standalone B711 driver module for GKID r663. Not approved for installation or automatic loading.
+          EOF
+
+          cat > "$STAGE/REVIEW-STATUS.txt" <<EOF
+          REVIEW-ONLY PACKAGE — NOT APPROVED FOR DEVICE INSTALLATION
+
+          Target: Poco X6 Pro (duchamp), reported kernel $EXPECTED_KERNEL_RELEASE
+          USB ID: 0bda:b711
+          Driver: lwfinger/rtl8xxxu
+          Driver commit: $DRIVER_COMMIT
+          Source evidence: GitHub Actions run $SOURCE_RUN_ID
+          ABI report: 85 imported symbols, 85 exact CRC matches, 0 missing, 0 mismatches.
+
+          SAFETY LIMITATIONS:
+          - No service.sh, post-fs-data.sh, or automatic module-loading script is included.
+          - No existing module is unloaded, blacklisted, replaced, or modified.
+          - Firmware search path on the target Android build has not yet been verified.
+          - Device USB enumeration, firmware loading, scan, association, traffic, reconnect,
+            suspend/resume, and regression tests have not yet been performed.
+          - Do not install or load this review candidate until the firmware path, dependency
+            availability, recovery procedure, and device test plan have been reviewed.
+          - This ZIP is not a kernel ZIP and must never be flashed as a boot/kernel image.
+          EOF
+
+          cp "$ROOT/r663-baseline/reproduction-metadata.txt" "$STAGE/"
+          cp "$CAND/abi-crc-report.txt" "$STAGE/"
+          cp "$CAND/build-metadata.txt" "$STAGE/"
+
+          (cd "$STAGE" && zip -qr "$OUT/rtl8xxxu-b711-review-r663.zip" .)
+          unzip -tq "$OUT/rtl8xxxu-b711-review-r663.zip"
+          sha256sum "$OUT/rtl8xxxu-b711-review-r663.zip" > "$OUT/SHA256SUMS"
+          cp "$CAND/module-modinfo.txt" "$OUT/"
+          cp "$CAND/module-build.log" "$OUT/"
+          cp "$CAND/abi-crc-report.txt" "$OUT/"
+          echo "Review-only package assembled. No device installation or loading performed."
+
+      - name: Upload review package and evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: RTL8XXXU-B711-review-only-r663
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
